@@ -6,7 +6,8 @@ export const DEFAULT_COLOR_PRESETS = [
   '#4D96FF',
   '#9B72F2',
   '#F8F9FA',
-  '#495057'
+  '#495057',
+  '#000000'
 ] as const;
 
 export const DEFAULT_DRAWING_COLOR = '#FF6B6B';

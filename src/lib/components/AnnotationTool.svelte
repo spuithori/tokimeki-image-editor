@@ -71,6 +71,8 @@
   import Slider from './Slider.svelte';
   import { haptic } from '../utils/haptics';
   import { DEFAULT_COLOR_PRESETS, DEFAULT_DRAWING_COLOR } from '../utils/colors';
+  import { prepareBrush } from '../utils/brush-engine';
+  import { endLiveBrushStroke } from '../utils/brush-canvas';
 
   // Popover state
   let colorPopoverOpen = $state(false);
@@ -81,6 +83,7 @@
   function selectTool(tool: AnnotationType | 'eraser') {
     if (currentTool === tool) return;
     haptic('selection');
+    if (tool === 'brush') prepareBrush();
     currentTool = tool;
   }
   function selectColor(c: string) {
@@ -134,6 +137,8 @@
   let currentTool = $state<AnnotationType | 'eraser'>(initialTool ?? 'pen');
   let currentColor = $state(initialColor ?? DEFAULT_DRAWING_COLOR);
   let strokeWidth = $state(initialStrokeWidth ?? 10);
+  let opacity = $state(100);
+  let supportsOpacity = $derived(currentTool !== 'eraser' && currentTool !== 'arrow');
   let shadowEnabled = $state(false);
   let ignoreBackground = $state(true); // Fill tool: ignore background image colors
   let eraserMode = $state<'layer' | 'paint'>('layer'); // Eraser mode: layer deletion or paint eraser
@@ -232,10 +237,51 @@
 
   // Drawing state
   let isDrawing = $state(false);
-  let currentAnnotation = $state<Annotation | null>(null);
+  let currentAnnotation = $state.raw<Annotation | null>(null);
 
   // Brush state for speed-based width calculation (using shared type)
-  let brushState = $state<BrushState | null>(null);
+  let brushState: BrushState | null = null;
+
+  interface PointerSample {
+    clientX: number;
+    clientY: number;
+    time: number;
+    pressure?: number;
+  }
+
+  // Pointer events fire just ahead of the mouse/touch events that drive drawing and carry
+  // what those lack: pen pressure and the movements coalesced into a single frame.
+  let pointerSamples: PointerSample[] = [];
+
+  function toPointerSample(event: PointerEvent): PointerSample {
+    const senses = event.pointerType === 'pen' && event.pressure > 0 && event.pressure !== 0.5;
+    return {
+      clientX: event.clientX,
+      clientY: event.clientY,
+      time: event.timeStamp,
+      pressure: senses ? event.pressure : undefined
+    };
+  }
+
+  function handlePointerDown(event: PointerEvent) {
+    if (event.isPrimary) pointerSamples = [toPointerSample(event)];
+  }
+
+  function handlePointerMove(event: PointerEvent) {
+    if (!event.isPrimary || !isDrawing || currentTool !== 'brush') return;
+    const coalesced = event.getCoalescedEvents?.() ?? [];
+    pointerSamples = (coalesced.length > 0 ? coalesced : [event]).map(toPointerSample);
+  }
+
+  function takePointerSamples(fallback: { clientX: number; clientY: number }): PointerSample[] {
+    const samples = pointerSamples;
+    pointerSamples = [];
+    return samples.length > 0 ? samples : [{ ...fallback, time: performance.now() }];
+  }
+
+  function withOpacity(annotation: Annotation): Annotation {
+    return opacity < 100 ? { ...annotation, opacity: opacity / 100 } : annotation;
+  }
 
   // Interaction state (using shared utility - SAME as Canvas and QuickDrawEditor)
   let interactionState = $state<EditorInteractionState>(createEditorInteractionState());
@@ -271,6 +317,8 @@
   let useWebGPUAnnotations = $state(false);
 
   onMount(() => {
+    if (currentTool === 'brush') prepareBrush();
+
     // Initialize WebGPU for annotations
     initAnnotationWebGPU().then((success) => {
       useWebGPUAnnotations = success;
@@ -435,7 +483,7 @@
       const fillResult = performFloodFill(imageData, imagePoint.x, imagePoint.y, 32);
 
       if (fillResult && fillResult.pixelCount > 0) {
-        const fillAnnotation = createFillAnnotation(imagePoint, currentColor, fillResult.mask);
+        const fillAnnotation = withOpacity(createFillAnnotation(imagePoint, currentColor, fillResult.mask));
         onUpdate([...annotations, fillAnnotation]);
       }
       return;
@@ -445,11 +493,12 @@
 
     if (currentTool === 'pen') {
       // Use shared drawing utility
-      currentAnnotation = createPenAnnotation(imagePoint, currentColor, strokeWidth, shadowEnabled);
+      currentAnnotation = withOpacity(createPenAnnotation(imagePoint, currentColor, strokeWidth, shadowEnabled));
     } else if (currentTool === 'brush') {
       // Use shared drawing utility
-      const result = createBrushAnnotation(imagePoint, currentColor, strokeWidth, shadowEnabled);
-      currentAnnotation = result.annotation;
+      const [sample] = takePointerSamples(coords);
+      const result = createBrushAnnotation(imagePoint, currentColor, strokeWidth, shadowEnabled, sample);
+      currentAnnotation = withOpacity(result.annotation);
       brushState = result.brushState;
     } else if (currentTool === 'arrow' || currentTool === 'rectangle') {
       currentAnnotation = {
@@ -460,6 +509,7 @@
         points: [imagePoint, imagePoint],
         shadow: shadowEnabled
       };
+      if (currentTool === 'rectangle') currentAnnotation = withOpacity(currentAnnotation);
     }
   }
 
@@ -563,11 +613,17 @@
       }
     } else if (currentTool === 'brush' && brushState) {
       // Use shared drawing utility
-      const result = addPointToBrush(currentAnnotation, imagePoint, brushState, strokeWidth);
-      if (result) {
-        currentAnnotation = result.annotation;
-        brushState = result.brushState;
+      let stroke = currentAnnotation;
+      let motion = brushState;
+      for (const sample of takePointerSamples(coords)) {
+        const point = toImageCoords(sample.clientX, sample.clientY);
+        const result = point && addPointToBrush(stroke, point, motion, strokeWidth, sample);
+        if (!result) continue;
+        stroke = result.annotation;
+        motion = result.brushState;
       }
+      currentAnnotation = stroke;
+      brushState = motion;
     } else if (currentTool === 'arrow' || currentTool === 'rectangle') {
       currentAnnotation = {
         ...currentAnnotation,
@@ -605,7 +661,11 @@
 
     // Apply exit stroke (抜き) for brush (using shared utility)
     if (currentAnnotation.type === 'brush' && brushState) {
-      currentAnnotation = finalizeBrushStroke(currentAnnotation, brushState.recentSpeeds);
+      currentAnnotation = finalizeBrushStroke(
+        currentAnnotation,
+        brushState.recentSpeeds,
+        performance.now() - brushState.lastPointTime
+      );
     }
 
     // Only save if annotation has enough points
@@ -640,6 +700,7 @@
       currentAnnotation = null;
     }
     brushState = null;
+    endLiveBrushStroke();
   }
 
   function findTextAnnotationAtPoint(canvasX: number, canvasY: number): Annotation | null {
@@ -679,6 +740,13 @@
         for (let j = 0; j < points.length - 1; j++) {
           const dist = pointToSegmentDistance(canvasX, canvasY, points[j], points[j + 1]);
           if (dist < hitRadius) return i;
+        }
+      } else if (annotation.type === 'brush') {
+        const totalScale = viewport.scale * viewport.zoom;
+        for (let j = 0; j < points.length; j++) {
+          const reach = ((annotation.points[j].width ?? annotation.strokeWidth) * totalScale) / 2;
+          const dist = pointToSegmentDistance(canvasX, canvasY, points[j], points[Math.min(j + 1, points.length - 1)]);
+          if (dist < Math.max(hitRadius, reach)) return i;
         }
       } else if (annotation.type === 'arrow') {
         if (points.length >= 2) {
@@ -754,7 +822,7 @@
         text: textInput.trim(),
         fontSize: fontSize
       };
-      onUpdate([...annotations, newAnnotation]);
+      onUpdate([...annotations, withOpacity(newAnnotation)]);
     }
     cancelTextInput();
   }
@@ -855,6 +923,7 @@
         isDrawing = false;
         currentAnnotation = null;
         brushState = null;
+        endLiveBrushStroke();
       }
 
       interactionState = {
@@ -1063,6 +1132,8 @@
   class:hovering-text={isHoveringText}
   class:hovering-resize={isHoveringResizeHandle}
   class:resizing-text={isResizingText}
+  onpointerdown={handlePointerDown}
+  onpointermove={handlePointerMove}
   onmousedown={handleMouseDown}
   ondblclick={handleDoubleClick}
   role="button"
@@ -1550,6 +1621,17 @@
         max={100}
         suffix="px"
         onInput={(v) => (strokeWidth = v)}
+      />
+    {/if}
+    {#if supportsOpacity}
+      <Slider
+        label={$_('annotate.opacity')}
+        value={opacity}
+        min={5}
+        max={100}
+        step={5}
+        suffix="%"
+        onInput={(v) => (opacity = v)}
       />
     {/if}
   {/snippet}

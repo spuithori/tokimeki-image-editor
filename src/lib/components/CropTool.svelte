@@ -214,21 +214,25 @@
   let edgeOffsetX = $derived(canvasCoords ? (canvasCoords.width - edgeBarLenH) / 2 : 0);
   let edgeOffsetY = $derived(canvasCoords ? (canvasCoords.height - edgeBarLenV) / 2 : 0);
 
-  onMount(() => {
-    if (containerElement) {
-      // Touch listeners need passive: false to allow preventDefault for pinch / drag
-      containerElement.addEventListener('touchstart', handleContainerTouchStartUnified as any, { passive: false });
-      containerElement.addEventListener('touchmove', handleContainerTouchMoveUnified as any, { passive: false });
-      containerElement.addEventListener('touchend', handleContainerTouchEndUnified as any, { passive: false });
-    }
+  onMount(() => cancelAnimation);
+
+  // The container only renders once the canvas is ready, which in cropOnly mode
+  // is after mount — bind to the element itself rather than to the mount lifecycle.
+  $effect(() => {
+    const el = containerElement;
+    if (!el) return;
+
+    // Touch listeners need passive: false to allow preventDefault for pinch / drag
+    el.addEventListener('touchstart', handleContainerTouchStartUnified, { passive: false });
+    el.addEventListener('touchmove', handleContainerTouchMoveUnified, { passive: false });
+    el.addEventListener('touchend', handleContainerTouchEndUnified, { passive: false });
+    el.addEventListener('touchcancel', handleContainerTouchEndUnified, { passive: false });
 
     return () => {
-      cancelAnimation();
-      if (containerElement) {
-        containerElement.removeEventListener('touchstart', handleContainerTouchStartUnified as any);
-        containerElement.removeEventListener('touchmove', handleContainerTouchMoveUnified as any);
-        containerElement.removeEventListener('touchend', handleContainerTouchEndUnified as any);
-      }
+      el.removeEventListener('touchstart', handleContainerTouchStartUnified);
+      el.removeEventListener('touchmove', handleContainerTouchMoveUnified);
+      el.removeEventListener('touchend', handleContainerTouchEndUnified);
+      el.removeEventListener('touchcancel', handleContainerTouchEndUnified);
     };
   });
 
@@ -300,6 +304,7 @@
       // The frame stays put on screen; the image moves beneath it.
       isPanning = true;
       isDragging = false;
+      isResizing = false;
       lastPanPosition = { x: coords.clientX, y: coords.clientY };
     }
   }
@@ -793,12 +798,10 @@
     }
 
     if (event.touches.length === 1) {
-      // Outside frame touch — same as inside: image scrolls under frame (Lightroom style).
-      event.preventDefault();
-      const touch = event.touches[0];
-      isPanning = true;
-      isResizing = false;
-      lastPanPosition = { x: touch.clientX, y: touch.clientY };
+      // Svelte delegates ontouchstart as passive, so handles are routed from here instead.
+      // No handle → pan, inside or outside the frame (Lightroom style).
+      const handle = target.closest<SVGElement>('[data-crop-handle]')?.dataset.cropHandle;
+      handleMouseDown(event, handle);
     }
   }
 
@@ -911,7 +914,6 @@
       opacity={circularGuide ? 0.35 : 1}
       style="pointer-events: all; cursor: grab;"
       onmousedown={(e) => handleMouseDown(e)}
-      ontouchstart={(e) => handleMouseDown(e)}
     />
 
     {#if circularGuide}
@@ -979,7 +981,7 @@
       fill="var(--tk-handle-fill)"
       style="pointer-events: all; cursor: n-resize; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.4));"
       onmousedown={(e) => handleMouseDown(e, 'n')}
-      ontouchstart={(e) => handleMouseDown(e, 'n')}
+      data-crop-handle="n"
     />
     <!-- Bottom edge -->
     <rect
@@ -991,7 +993,7 @@
       fill="var(--tk-handle-fill)"
       style="pointer-events: all; cursor: s-resize; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.4));"
       onmousedown={(e) => handleMouseDown(e, 's')}
-      ontouchstart={(e) => handleMouseDown(e, 's')}
+      data-crop-handle="s"
     />
     <!-- Left edge -->
     <rect
@@ -1003,7 +1005,7 @@
       fill="var(--tk-handle-fill)"
       style="pointer-events: all; cursor: w-resize; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.4));"
       onmousedown={(e) => handleMouseDown(e, 'w')}
-      ontouchstart={(e) => handleMouseDown(e, 'w')}
+      data-crop-handle="w"
     />
     <!-- Right edge -->
     <rect
@@ -1015,7 +1017,7 @@
       fill="var(--tk-handle-fill)"
       style="pointer-events: all; cursor: e-resize; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.4));"
       onmousedown={(e) => handleMouseDown(e, 'e')}
-      ontouchstart={(e) => handleMouseDown(e, 'e')}
+      data-crop-handle="e"
     />
 
     <!-- ─── Corner L-brackets ─── -->
@@ -1037,7 +1039,7 @@
       fill="transparent"
       style="pointer-events: all; cursor: nw-resize;"
       onmousedown={(e) => handleMouseDown(e, 'nw')}
-      ontouchstart={(e) => handleMouseDown(e, 'nw')}
+      data-crop-handle="nw"
     />
 
     <!-- NE corner -->
@@ -1058,7 +1060,7 @@
       fill="transparent"
       style="pointer-events: all; cursor: ne-resize;"
       onmousedown={(e) => handleMouseDown(e, 'ne')}
-      ontouchstart={(e) => handleMouseDown(e, 'ne')}
+      data-crop-handle="ne"
     />
 
     <!-- SW corner -->
@@ -1079,7 +1081,7 @@
       fill="transparent"
       style="pointer-events: all; cursor: sw-resize;"
       onmousedown={(e) => handleMouseDown(e, 'sw')}
-      ontouchstart={(e) => handleMouseDown(e, 'sw')}
+      data-crop-handle="sw"
     />
 
     <!-- SE corner -->
@@ -1100,7 +1102,7 @@
       fill="transparent"
       style="pointer-events: all; cursor: se-resize;"
       onmousedown={(e) => handleMouseDown(e, 'se')}
-      ontouchstart={(e) => handleMouseDown(e, 'se')}
+      data-crop-handle="se"
     />
   </svg>
 

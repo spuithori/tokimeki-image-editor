@@ -109,6 +109,7 @@
   "annotate.text": "Text",
   "annotate.color": "Color",
   "annotate.strokeWidth": "Stroke Width",
+  "annotate.opacity": "Opacity",
   "annotate.fontSize": "Font Size",
   "annotate.shadow": "Shadow",
   "annotate.ignoreBackground": "Ignore Background",

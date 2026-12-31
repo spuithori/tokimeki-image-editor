@@ -10,6 +10,7 @@
 import type { Annotation, AnnotationPoint, Viewport, CropArea } from '../types';
 import { simplifyPath } from '../wasm/stroke-processor';
 import { getLODLevel } from './lod';
+import { traceBrushBody } from './brush-engine';
 
 // ============================================
 // Types
@@ -27,6 +28,12 @@ export interface BrushState {
   lastPointPos: { x: number; y: number } | null;
   recentSpeeds: number[];
   strokeStartTime: number;
+  speed?: number;
+}
+
+export interface BrushInput {
+  time?: number;
+  pressure?: number;
 }
 
 // ============================================
@@ -34,6 +41,19 @@ export interface BrushState {
 // ============================================
 
 export const MIN_POINT_DISTANCE = 3;
+
+const BRUSH_ENTRY_WIDTH = 1.2;
+const BRUSH_MIN_WIDTH = 0.26;
+const BRUSH_MAX_WIDTH = 2.5;
+const BRUSH_SWELL = 0.5;
+const BRUSH_THIN = 0.8;
+const BRUSH_FRAME_MS = 16;
+const BRUSH_IDLE_MS = 80;
+
+function easeBetween(from: number, to: number, value: number): number {
+  const t = Math.min(1, Math.max(0, (value - from) / (to - from)));
+  return t * t * (3 - 2 * t);
+}
 
 // ============================================
 // Coordinate Conversion
@@ -174,6 +194,11 @@ export function createEraserStrokeAnnotation(
   };
 }
 
+/** Full width of a pen-pressed brush. Reaches the same maximum as the speed-driven width. */
+function pressedWidth(baseStrokeWidth: number, pressure: number): number {
+  return baseStrokeWidth * (0.06 + 2.44 * Math.pow(Math.min(1, Math.max(0, pressure)), 1.25));
+}
+
 /**
  * Create a new brush annotation with initial width
  */
@@ -181,10 +206,13 @@ export function createBrushAnnotation(
   startPoint: AnnotationPoint,
   color: string,
   strokeWidth: number,
-  shadow: boolean = false
+  shadow: boolean = false,
+  input: BrushInput = {}
 ): { annotation: Annotation; brushState: BrushState } {
-  const now = performance.now();
-  const initialWidth = strokeWidth * 0.15; // Entry stroke (入り)
+  const now = input.time ?? performance.now();
+  const initialWidth = input.pressure === undefined
+    ? strokeWidth * BRUSH_ENTRY_WIDTH
+    : pressedWidth(strokeWidth, input.pressure);
 
   return {
     annotation: {
@@ -192,7 +220,7 @@ export function createBrushAnnotation(
       type: 'brush',
       color,
       strokeWidth,
-      points: [{ ...startPoint, width: initialWidth }],
+      points: [{ x: startPoint.x, y: startPoint.y, width: initialWidth, dry: 0 }],
       shadow
     },
     brushState: {
@@ -246,18 +274,19 @@ export function addPointToPen(
 }
 
 /**
- * Add a point to a brush annotation with speed-based width calculation
+ * Add a point to a brush annotation. Width follows pen pressure when the device
+ * reports it and movement speed otherwise; fast movement also starves the bristles.
  * Returns null if point is too close, otherwise returns updated annotation and brush state
  */
 export function addPointToBrush(
   annotation: Annotation,
   point: AnnotationPoint,
   brushState: BrushState,
-  baseStrokeWidth: number
+  baseStrokeWidth: number,
+  input: BrushInput = {}
 ): { annotation: Annotation; brushState: BrushState } | null {
-  const now = performance.now();
+  const now = input.time ?? performance.now();
   const timeDelta = now - brushState.lastPointTime;
-  const strokeAge = now - brushState.strokeStartTime;
 
   if (!brushState.lastPointPos || timeDelta <= 0) {
     return null;
@@ -266,52 +295,55 @@ export function addPointToBrush(
   const dx = point.x - brushState.lastPointPos.x;
   const dy = point.y - brushState.lastPointPos.y;
   const distance = Math.sqrt(dx * dx + dy * dy);
-
-  // Calculate speed (pixels per millisecond)
-  const speed = distance / timeDelta;
+  const rawSpeed = distance / timeDelta;
 
   // Adaptive minimum distance: slower drawing requires larger gaps
-  const slowSpeedFactor = Math.max(0, 1 - speed * 2);
-  const adaptiveMinDistance = MIN_POINT_DISTANCE * (1 + slowSpeedFactor * 2);
-
-  if (distance < adaptiveMinDistance) {
+  const slowSpeedFactor = Math.max(0, 1 - rawSpeed * 2);
+  if (distance < MIN_POINT_DISTANCE * (1 + slowSpeedFactor * 2)) {
     return null;
   }
 
-  // Track recent speeds for exit stroke analysis
-  const newRecentSpeeds = [...brushState.recentSpeeds.slice(-9), speed];
+  // Responses are expressed per 60Hz frame so high-rate pointers feel the same as mice
+  const frames = Math.min(4, timeDelta / BRUSH_FRAME_MS);
+  const settle = (perFrame: number) => 1 - Math.pow(1 - perFrame, frames);
 
-  // Map speed to width: faster = thinner, slower = thicker
-  const minWidth = baseStrokeWidth * 0.2;
-  const maxWidth = baseStrokeWidth * 2.5;
+  const speed = brushState.speed === undefined
+    ? rawSpeed
+    : brushState.speed + (rawSpeed - brushState.speed) * settle(0.75);
 
-  // Inverse relationship: high speed = low width (exponential decay)
-  const speedFactor = Math.exp(-speed * 2.5);
-  let targetWidth = minWidth + (maxWidth - minWidth) * speedFactor;
-
-  // Entry stroke enhancement (入り): gradually increase width for first ~150ms
-  if (strokeAge < 150) {
-    const entryFactor = Math.min(1, strokeAge / 150);
-    const easedEntry = 1 - Math.pow(1 - entryFactor, 3); // Cubic ease-out
-    const entryMinWidth = baseStrokeWidth * 0.15;
-    targetWidth = entryMinWidth + (targetWidth - entryMinWidth) * easedEntry;
+  let targetWidth: number;
+  if (input.pressure === undefined) {
+    targetWidth = baseStrokeWidth * (BRUSH_MIN_WIDTH + (BRUSH_MAX_WIDTH - BRUSH_MIN_WIDTH) * Math.exp(-speed * 1.5));
+  } else {
+    targetWidth = pressedWidth(baseStrokeWidth, input.pressure);
   }
 
-  // Smooth width transition
-  const lastWidth = annotation.points[annotation.points.length - 1].width || baseStrokeWidth;
-  const smoothingFactor = 0.3 + slowSpeedFactor * 0.4;
-  const smoothedWidth = lastWidth * (1 - smoothingFactor) + targetWidth * smoothingFactor;
+  const last = annotation.points[annotation.points.length - 1];
+  const lastWidth = last.width || baseStrokeWidth;
+  const response = input.pressure === undefined ? 0.42 + slowSpeedFactor * 0.35 : 0.8;
+  const change = (targetWidth - lastWidth) * settle(response);
+  // Bristles spread and gather over distance, never in place: this keeps a stroke that
+  // slows down to stop from ballooning at its end.
+  const give = input.pressure === undefined ? 1 : 2.4;
+  const width = lastWidth + Math.min(distance * BRUSH_SWELL * give, Math.max(-distance * BRUSH_THIN * give, change));
+
+  const body = Math.min(1, baseStrokeWidth / 40);
+  const lightness = input.pressure === undefined ? 1 : 1.25 - input.pressure * 0.75;
+  const targetDry = easeBetween(1.5, 7.5, speed) * body * lightness;
+  const lastDry = last.dry ?? 0;
+  const dry = Math.min(0.9, lastDry + (targetDry - lastDry) * settle(0.4));
 
   return {
     annotation: {
       ...annotation,
-      points: [...annotation.points, { ...point, width: smoothedWidth }]
+      points: [...annotation.points, { x: point.x, y: point.y, width, dry }]
     },
     brushState: {
       lastPointTime: now,
       lastPointPos: { x: point.x, y: point.y },
-      recentSpeeds: newRecentSpeeds,
-      strokeStartTime: brushState.strokeStartTime
+      recentSpeeds: [...brushState.recentSpeeds.slice(-9), speed],
+      strokeStartTime: brushState.strokeStartTime,
+      speed
     }
   };
 }
@@ -321,68 +353,38 @@ export function addPointToBrush(
 // ============================================
 
 /**
- * Apply exit stroke (抜き) to brush annotation
- * Differentiates between とめ (tome/stop), はね (hane/flick), and normal endings
+ * Shape the end of a brush stroke from how the hand left the paper:
+ * a pause keeps the full width (とめ), a flick runs out to a point (はね・はらい).
  */
 export function finalizeBrushStroke(
   annotation: Annotation,
-  recentSpeeds: number[]
+  recentSpeeds: number[],
+  idleTime: number = 0
 ): Annotation {
-  if (annotation.type !== 'brush' || annotation.points.length < 2) {
+  if (annotation.type !== 'brush' || annotation.points.length < 3 || idleTime > BRUSH_IDLE_MS) {
     return annotation;
   }
 
+  const exit = recentSpeeds.slice(-3);
+  const exitSpeed = exit.reduce((a, b) => a + b, 0) / Math.max(1, exit.length);
+  const flick = easeBetween(0.35, 1.1, exitSpeed);
+  if (flick === 0) return annotation;
+
   const points = [...annotation.points];
+  const last = points.length - 1;
+  let total = 0;
+  for (let i = 1; i <= last; i++) {
+    total += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+  }
+  const bodyWidth = points[Math.max(0, last - 3)].width ?? annotation.strokeWidth;
+  const taper = Math.min(total * 0.55, bodyWidth * (0.8 + 1.8 * flick) + exitSpeed * 14);
 
-  // Analyze exit velocity
-  const avgExitSpeed = recentSpeeds.length > 0
-    ? recentSpeeds.reduce((a, b) => a + b, 0) / recentSpeeds.length
-    : 0.5;
-
-  // Speed thresholds for different stroke endings
-  const isHane = avgExitSpeed > 0.5; // Fast exit = はね (flick)
-  const isTome = avgExitSpeed < 0.25; // Slow exit = とめ (stop)
-
-  if (isTome) {
-    // とめ (stopping stroke): maintain width, slight rounding
-    const taperCount = Math.min(2, Math.floor(points.length * 0.15));
-    for (let i = 0; i < taperCount; i++) {
-      const idx = points.length - 1 - i;
-      if (idx >= 0 && points[idx].width !== undefined) {
-        const taperFactor = (i + 1) / (taperCount + 1);
-        points[idx] = {
-          ...points[idx],
-          width: points[idx].width! * (1 - taperFactor * 0.2)
-        };
-      }
-    }
-  } else if (isHane) {
-    // はね (flicking stroke): sharp taper
-    const taperCount = Math.min(8, Math.floor(points.length * 0.4));
-    for (let i = 0; i < taperCount; i++) {
-      const idx = points.length - 1 - i;
-      if (idx >= 0 && points[idx].width !== undefined) {
-        const taperFactor = (i + 1) / taperCount;
-        const easedTaper = Math.pow(taperFactor, 1.5);
-        points[idx] = {
-          ...points[idx],
-          width: points[idx].width! * (1 - easedTaper * 0.9)
-        };
-      }
-    }
-  } else {
-    // Medium speed: normal taper
-    const taperCount = Math.min(5, Math.floor(points.length * 0.3));
-    for (let i = 0; i < taperCount; i++) {
-      const idx = points.length - 1 - i;
-      if (idx >= 0 && points[idx].width !== undefined) {
-        const taperFactor = (i + 1) / taperCount;
-        points[idx] = {
-          ...points[idx],
-          width: points[idx].width! * (1 - taperFactor * 0.6)
-        };
-      }
-    }
+  let toEnd = 0;
+  for (let i = last; i > 0 && toEnd < taper; i--) {
+    const remaining = Math.pow(toEnd / taper, 0.75);
+    const keep = 1 - flick * 0.97 * (1 - remaining);
+    points[i] = { ...points[i], width: (points[i].width ?? annotation.strokeWidth) * keep };
+    toEnd += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
   }
 
   return { ...annotation, points };
@@ -968,48 +970,7 @@ export function getCompositeImageData(
         ctx.stroke();
       }
     } else if (annotation.type === 'brush') {
-      ctx.fillStyle = annotation.color;
-
-      if (annotation.points.length === 1) {
-        const point = annotation.points[0];
-        const radius = (point.width ?? annotation.strokeWidth) / 2;
-        ctx.beginPath();
-        ctx.arc(point.x, point.y, radius, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        for (let i = 0; i < annotation.points.length - 1; i++) {
-          const p0 = annotation.points[i];
-          const p1 = annotation.points[i + 1];
-          const r0 = (p0.width ?? annotation.strokeWidth) / 2;
-          const r1 = (p1.width ?? annotation.strokeWidth) / 2;
-
-          const dx = p1.x - p0.x;
-          const dy = p1.y - p0.y;
-          const len = Math.sqrt(dx * dx + dy * dy);
-          if (len === 0) continue;
-
-          const nx = -dy / len;
-          const ny = dx / len;
-
-          ctx.beginPath();
-          ctx.moveTo(p0.x + nx * r0, p0.y + ny * r0);
-          ctx.lineTo(p1.x + nx * r1, p1.y + ny * r1);
-          ctx.lineTo(p1.x - nx * r1, p1.y - ny * r1);
-          ctx.lineTo(p0.x - nx * r0, p0.y - ny * r0);
-          ctx.closePath();
-          ctx.fill();
-
-          ctx.beginPath();
-          ctx.arc(p0.x, p0.y, r0, 0, Math.PI * 2);
-          ctx.fill();
-        }
-
-        const lastPoint = annotation.points[annotation.points.length - 1];
-        const lastRadius = (lastPoint.width ?? annotation.strokeWidth) / 2;
-        ctx.beginPath();
-        ctx.arc(lastPoint.x, lastPoint.y, lastRadius, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      traceBrushBody(ctx, annotation, (annotation.opacity ?? 1) < 1 ? 1 : 0.6);
     } else if (annotation.type === 'fill' && annotation.fillMask) {
       // Apply fill mask
       const mask = annotation.fillMask;
@@ -1105,48 +1066,7 @@ export function getAnnotationOnlyImageData(
         ctx.stroke();
       }
     } else if (annotation.type === 'brush') {
-      ctx.fillStyle = annotation.color;
-
-      if (annotation.points.length === 1) {
-        const point = annotation.points[0];
-        const radius = (point.width ?? annotation.strokeWidth) / 2;
-        ctx.beginPath();
-        ctx.arc(point.x, point.y, radius, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        for (let i = 0; i < annotation.points.length - 1; i++) {
-          const p0 = annotation.points[i];
-          const p1 = annotation.points[i + 1];
-          const r0 = (p0.width ?? annotation.strokeWidth) / 2;
-          const r1 = (p1.width ?? annotation.strokeWidth) / 2;
-
-          const dx = p1.x - p0.x;
-          const dy = p1.y - p0.y;
-          const len = Math.sqrt(dx * dx + dy * dy);
-          if (len === 0) continue;
-
-          const nx = -dy / len;
-          const ny = dx / len;
-
-          ctx.beginPath();
-          ctx.moveTo(p0.x + nx * r0, p0.y + ny * r0);
-          ctx.lineTo(p1.x + nx * r1, p1.y + ny * r1);
-          ctx.lineTo(p1.x - nx * r1, p1.y - ny * r1);
-          ctx.lineTo(p0.x - nx * r0, p0.y - ny * r0);
-          ctx.closePath();
-          ctx.fill();
-
-          ctx.beginPath();
-          ctx.arc(p0.x, p0.y, r0, 0, Math.PI * 2);
-          ctx.fill();
-        }
-
-        const lastPoint = annotation.points[annotation.points.length - 1];
-        const lastRadius = (lastPoint.width ?? annotation.strokeWidth) / 2;
-        ctx.beginPath();
-        ctx.arc(lastPoint.x, lastPoint.y, lastRadius, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      traceBrushBody(ctx, annotation, (annotation.opacity ?? 1) < 1 ? 1 : 0.6);
     } else if (annotation.type === 'fill' && annotation.fillMask) {
       // Apply fill mask - fill the masked area with the annotation color
       const mask = annotation.fillMask;

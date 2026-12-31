@@ -98,6 +98,7 @@ export interface AnnotationPoint {
   y: number; // image coordinates
   width?: number; // for brush: width at this point (based on speed)
   pressure?: number; // for pressure-sensitive input
+  dry?: number; // for brush: how starved of ink the bristles are at this point (0-1)
 }
 
 export interface Annotation {
@@ -107,6 +108,7 @@ export interface Annotation {
   strokeWidth: number; // in image coordinates (base width for brush)
   points: AnnotationPoint[]; // For pen/brush: all points, for arrow/rectangle: [start, end], for text: [position]
   shadow: boolean; // Enable drop shadow
+  opacity?: number; // 0-1, defaults to 1
   // Text-specific properties
   text?: string; // Text content for text annotations
   fontSize?: number; // Font size in image coordinates

@@ -53,7 +53,8 @@
     getInputFile,
     handleDragOver
   } from '../utils/editor-core';
-  import { calculateFitScale, downloadImage } from '../utils/canvas';
+  import { calculateFitScale, clearFillCanvasCache, downloadImage } from '../utils/canvas';
+  import { clearBrushPictures } from '../utils/brush-canvas';
   import { haptic } from '../utils/haptics';
   import BottomDock from './BottomDock.svelte';
   import IconButton from './IconButton.svelte';
@@ -281,6 +282,8 @@
   }
 
   onDestroy(() => {
+    clearBrushPictures();
+    clearFillCanvasCache();
     for (const asset of userStampAssets) {
       if (asset.content.startsWith('blob:')) {
         URL.revokeObjectURL(asset.content);

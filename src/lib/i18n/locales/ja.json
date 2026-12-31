@@ -109,6 +109,7 @@
   "annotate.text": "テキスト",
   "annotate.color": "色",
   "annotate.strokeWidth": "線の太さ",
+  "annotate.opacity": "濃さ",
   "annotate.fontSize": "フォントサイズ",
   "annotate.shadow": "影",
   "annotate.ignoreBackground": "背景を無視",
